@@ -1,5 +1,7 @@
 [requires]
-xrpl/3.2.0
+# xahaud's libxrpl, with PQSignatures: the version that
+# `conan export .` reports in the xahaud source tree.
+xrpl/0.0.0
 
 [generators]
 CMakeDeps

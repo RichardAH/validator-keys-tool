@@ -1,15 +1,27 @@
 # validator-keys-tool
 
-Rippled validator key generation tool
+Xahau validator key generation tool. Generates validator and validator list
+publisher keys, tokens and revocations, classical ("L") or classical plus
+post-quantum ("LR", the PQSignatures amendment).
+
+This is the `ripple/validator-keys-tool` rewritten against xahaud's `libxrpl`.
+Its output for classical keys is unchanged.
 
 
 ## Build
 
-If you do not have package `xrpl` in your local Conan cache, it can be added by following the instructions in the [BUILD.md](https://github.com/XRPLF/rippled/blob/master/BUILD.md#patched-recipes) file in the rippled GitHub repository.
+The tool links against xahaud's `libxrpl`, which carries the post-quantum
+code, so it needs the Conan package `xrpl` that the xahaud source tree
+exports (rippled's will not do). From a xahaud checkout that has
+PQSignatures:
 
-The build requirements and commands are the exact same as
-[those](https://github.com/XRPLF/rippled/blob/develop/BUILD.md) for rippled.
-In short:
+```
+conan export external/pqov --user xahaud --channel stable
+conan export . # exports xrpl/<version>
+```
+
+and set that `<version>` in this repository's `conanfile.txt`. The build
+requirements and commands are otherwise those of xahaud. In short:
 
 ```
 mkdir .build

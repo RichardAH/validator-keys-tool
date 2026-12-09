@@ -1,3 +1,23 @@
+//------------------------------------------------------------------------------
+/*
+    This file is part of validator-keys-tool:
+        https://github.com/ripple/validator-keys-tool
+    Copyright (c) 2016 Ripple Labs Inc.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose  with  or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE  SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH  REGARD  TO  THIS  SOFTWARE  INCLUDING  ALL  IMPLIED  WARRANTIES  OF
+    MERCHANTABILITY  AND  FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY  SPECIAL ,  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER  RESULTING  FROM  LOSS  OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION  OF  CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+//==============================================================================
+
 #include <ValidatorKeys.h>
 #include <ValidatorKeysTool.h>
 
@@ -5,13 +25,16 @@
 #include <xrpl/basics/base64.h>
 #include <xrpl/beast/core/SemanticVersion.h>
 #include <xrpl/beast/unit_test.h>
-#include <xrpl/beast/unit_test/global_suites.h>
-#include <xrpl/beast/unit_test/reporter.h>
 
 #include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 #include <boost/preprocessor/stringize.hpp>
 #include <boost/program_options.hpp>
+
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <sstream>
 
 #ifdef BOOST_MSVC
 #include <Windows.h>
@@ -22,7 +45,7 @@
 //  and follow the format described at http://semver.org/
 //--------------------------------------------------------------------------
 char const* const versionString =
-    "0.3.2"
+    "0.4.0"
 
 #if defined(DEBUG) || defined(SANITIZER)
     "+"
@@ -46,32 +69,146 @@ runUnitTests()
 {
     using namespace beast::unit_test;
     reporter r;
-    bool const anyFailed = r.runEach(globalSuites());
+    bool const anyFailed = r.run_each(global_suites());
     if (anyFailed)
         return EXIT_FAILURE;  // LCOV_EXCL_LINE
     return EXIT_SUCCESS;
 }
 
-void
-createKeyFile(boost::filesystem::path const& keyFile)
+// The note every command that makes or uses LR keys ends with.
+static void
+printLRNote()
 {
-    using namespace xrpl;
+    std::cout
+        << "These are LR keys: the master key has a post-quantum key bound\n"
+           "to it, and so has every ephemeral key it issues. Servers accept\n"
+           "them only once the PQSignatures amendment is enabled, and once a\n"
+           "server has seen an LR manifest for this master key it accepts\n"
+           "nothing less from it: this cannot be undone.\n\n";
+}
+
+static std::string
+readFile(boost::filesystem::path const& file)
+{
+    std::ifstream ifs(file.string(), std::ios::in | std::ios::binary);
+    if (!ifs)
+        throw std::runtime_error("Failed to open file: " + file.string());
+
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    return ss.str();
+}
+
+void
+createKeyFile(boost::filesystem::path const& keyFile, bool pq)
+{
+    using namespace ripple;
 
     if (exists(keyFile))
         throw std::runtime_error(
             "Refusing to overwrite existing key file: " + keyFile.string());
 
-    ValidatorKeys const keys(KeyType::Ed25519);
+    ValidatorKeys const keys(KeyType::ed25519, pq);
     keys.writeToFile(keyFile);
 
     std::cout << "Validator keys stored in " << keyFile.string()
               << "\n\nThis file should be stored securely and not shared.\n\n";
+
+    if (keys.isLR())
+        printLRNote();
+}
+
+void
+addPQKey(boost::filesystem::path const& keyFile)
+{
+    using namespace ripple;
+
+    auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
+
+    keys.addPQKey();
+    keys.writeToFile(keyFile);
+
+    std::cout << "A post-quantum key has been bound to validator "
+              << toBase58(TokenType::NodePublic, keys.publicKey())
+              << "\nand stored in " << keyFile.string() << "\n\n";
+    printLRNote();
+    std::cout << "It takes effect with the next token. Run create_token, then\n"
+                 "update the xahaud.cfg file with the new token and restart "
+                 "xahaud.\n\n";
+}
+
+void
+showListKey(boost::filesystem::path const& keyFile)
+{
+    using namespace ripple;
+
+    auto const keys = ValidatorKeys::make_ValidatorKeys(keyFile);
+
+    if (keys.revoked())
+        std::cout << "WARNING: Validator keys have been revoked!\n\n";
+
+    std::cout << "For a server to trust validator lists published with this "
+                 "key:\n\n";
+    std::cout << "[validator_list_keys]\n" << keys.listKey() << "\n\n";
+
+    if (keys.isLR())
+        std::cout
+            << "The line is the master key followed by the fingerprint of "
+               "its\npost-quantum key. A server configured with it trusts "
+               "this\npublisher only through a manifest that binds that key, "
+               "and only\nlists signed by both kinds of key.\n\n";
+}
+
+void
+signWithToken(
+    boost::filesystem::path const& tokenFile,
+    boost::filesystem::path const& dataFile)
+{
+    using namespace ripple;
+
+    // The token alone, or anything that has it under a [validator_token]
+    // header: what create_token printed, or the server's config file. Under
+    // a header the token ends at the first empty line or the next section.
+    std::string tokenText;
+    {
+        auto const trim = [](std::string const& line) {
+            auto const first = line.find_first_not_of(" \t\r");
+            if (first == std::string::npos)
+                return std::string{};
+            return line.substr(
+                first, line.find_last_not_of(" \t\r") - first + 1);
+        };
+
+        std::vector<std::string> lines;
+        {
+            std::istringstream text(readFile(tokenFile));
+            for (std::string line; std::getline(text, line);)
+                lines.push_back(trim(line));
+        }
+
+        auto it = std::find(lines.begin(), lines.end(), "[validator_token]");
+        bool const underHeader = it != lines.end();
+        it = underHeader ? std::next(it) : lines.begin();
+
+        for (; it != lines.end(); ++it)
+        {
+            if (underHeader && (it->empty() || it->front() == '['))
+                break;
+            if (!it->empty() && it->front() != '#')
+                tokenText += *it;
+        }
+    }
+
+    auto const token = ParsedToken::parse(tokenText);
+
+    std::cout << token.sign(readFile(dataFile)) << std::endl;
+    std::cout << std::endl;
 }
 
 void
 createToken(boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
 
@@ -89,7 +226,7 @@ createToken(boost::filesystem::path const& keyFile)
     keys.writeToFile(keyFile);
 
     std::cout
-        << "Update rippled.cfg file with these values and restart xrpld:\n\n";
+        << "Update xahaud.cfg file with these values and restart xahaud:\n\n";
     std::cout << "# validator public key: "
               << toBase58(TokenType::NodePublic, keys.publicKey()) << "\n\n";
     std::cout << "[validator_token]\n";
@@ -100,12 +237,15 @@ createToken(boost::filesystem::path const& keyFile)
         std::cout << tokenStr.substr(i, len) << std::endl;
 
     std::cout << std::endl;
+
+    if (keys.isLR())
+        printLRNote();
 }
 
 void
 createRevocation(boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
 
@@ -120,7 +260,7 @@ createRevocation(boost::filesystem::path const& keyFile)
     keys.writeToFile(keyFile);
 
     std::cout
-        << "Update rippled.cfg file with these values and restart xrpld:\n\n";
+        << "Update xahaud.cfg file with these values and restart xahaud:\n\n";
     std::cout << "# validator public key: "
               << toBase58(TokenType::NodePublic, keys.publicKey()) << "\n\n";
     std::cout << "[validator_key_revocation]\n";
@@ -133,9 +273,9 @@ createRevocation(boost::filesystem::path const& keyFile)
 }
 
 void
-attestDomain(xrpl::ValidatorKeys const& keys)
+attestDomain(ripple::ValidatorKeys const& keys)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     if (keys.domain().empty())
     {
@@ -162,7 +302,7 @@ attestDomain(xrpl::ValidatorKeys const& keys)
 void
 attestDomain(boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
 
@@ -176,7 +316,7 @@ attestDomain(boost::filesystem::path const& keyFile)
 void
 setDomain(std::string const& domain, boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
 
@@ -211,8 +351,8 @@ setDomain(std::string const& domain, boost::filesystem::path const& keyFile)
     attestDomain(keys);
 
     std::cout << "\n";
-    std::cout << "You also need to update the rippled.cfg file to add a new\n";
-    std::cout << "validator token and restart xrpld:\n\n";
+    std::cout << "You also need to update the xahaud.cfg file to add a new\n";
+    std::cout << "validator token and restart xahaud:\n\n";
     std::cout << "# validator public key: "
               << toBase58(TokenType::NodePublic, keys.publicKey()) << "\n\n";
     std::cout << "[validator_token]\n";
@@ -228,7 +368,7 @@ setDomain(std::string const& domain, boost::filesystem::path const& keyFile)
 void
 signData(std::string const& data, boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     if (data.empty())
         throw std::runtime_error(
@@ -248,7 +388,7 @@ generateManifest(
     std::string const& type,
     boost::filesystem::path const& keyFile)
 {
-    using namespace xrpl;
+    using namespace ripple;
 
     auto keys = ValidatorKeys::make_ValidatorKeys(keyFile);
 
@@ -264,7 +404,7 @@ generateManifest(
     if (type == "base64")
     {
         std::cout << "Manifest #" << keys.sequence() << " (Base64):\n";
-        std::cout << base64Encode(m.data(), m.size()) << "\n\n";
+        std::cout << base64_encode(m.data(), m.size()) << "\n\n";
         return;
     }
 
@@ -282,7 +422,8 @@ int
 runCommand(
     std::string const& command,
     std::vector<std::string> const& args,
-    boost::filesystem::path const& keyFile)
+    boost::filesystem::path const& keyFile,
+    bool pq)
 {
     using namespace std;
 
@@ -295,6 +436,9 @@ runCommand(
         {"attest_domain", 0},
         {"show_manifest", 1},
         {"sign", 1},
+        {"add_pq_key", 0},
+        {"show_list_key", 0},
+        {"sign_with_token", 2},
     };
 
     auto const iArgs = commandArgs.find(command);
@@ -305,8 +449,18 @@ runCommand(
     if (args.size() != iArgs->second)
         throw std::runtime_error("Syntax error: Wrong number of arguments");
 
+    if (pq && command != "create_keys")
+        throw std::runtime_error(
+            "Syntax error: --pq applies to create_keys only");
+
     if (command == "create_keys")
-        createKeyFile(keyFile);
+        createKeyFile(keyFile, pq);
+    else if (command == "add_pq_key")
+        addPQKey(keyFile);
+    else if (command == "show_list_key")
+        showListKey(keyFile);
+    else if (command == "sign_with_token")
+        signWithToken(args[0], args[1]);
     else if (command == "create_token")
         createToken(keyFile);
     else if (command == "revoke_keys")
@@ -346,7 +500,10 @@ printHelp(const boost::program_options::options_description& desc)
         << "validator-keys [options] <command> [<argument> ...]\n"
         << desc << std::endl
         << "Commands: \n"
-           "     create_keys                   Generate validator keys.\n"
+           "     create_keys                   Generate validator keys. With "
+           "--pq, LR keys.\n"
+           "     add_pq_key                    Bind a post-quantum key to "
+           "existing keys.\n"
            "     create_token                  Generate validator token.\n"
            "     revoke_keys                   Revoke validator keys.\n"
            "     sign <data>                   Sign string with validator "
@@ -358,7 +515,14 @@ printHelp(const boost::program_options::options_description& desc)
            "     clear_domain                  Disassociate a domain from a "
            "validator key.\n"
            "     attest_domain                 Produce the attestation string "
-           "for a domain.\n";
+           "for a domain.\n"
+           "     show_list_key                 Show the [validator_list_keys] "
+           "entry for a publisher.\n"
+           "     sign_with_token <token file> <data file>\n"
+           "                                   Sign a file with a token's "
+           "ephemeral key, as a\n"
+           "                                   publisher signs a validator "
+           "list.\n";
 }
 // LCOV_EXCL_STOP
 
@@ -388,7 +552,9 @@ main(int argc, char** argv)
     po::options_description general("General Options");
     general.add_options()("help,h", "Display this message.")(
         "keyfile", po::value<std::string>(), "Specify the key file.")(
-        "unittest,u", "Perform unit tests.")(
+        "pq",
+        "With create_keys: also generate a post-quantum master key (LR "
+        "keys).")("unittest,u", "Perform unit tests.")(
         "version", "Display the build version.");
 
     po::options_description hidden("Hidden options");
@@ -458,7 +624,8 @@ main(int argc, char** argv)
         return runCommand(
             vm["command"].as<std::string>(),
             vm["arguments"].as<std::vector<std::string>>(),
-            keyFile);
+            keyFile,
+            vm.count("pq") != 0);
     }
     catch (std::exception const& e)
     {
